@@ -499,11 +499,10 @@ def cli() -> int:
 
 
 if __name__ == "__main__":
-    if tk is None:
-        import sys
-        if len(sys.argv) == 1:
-            print("缺少 Tk 图形库。Fedora 请安装 python3-tkinter；也可使用命令行：\n"
-                  "python3 nokia_video_converter.py 视频.mp4 -o 输出目录", file=sys.stderr)
-            raise SystemExit(2)
+    if len(sys.argv) > 1:
         raise SystemExit(cli())
+    if tk is None:
+        print("缺少 Tk 图形库。Fedora 请安装 python3-tkinter；也可使用命令行：\n"
+              "python3 nokia_video_converter.py 视频.mp4 -o 输出目录", file=sys.stderr)
+        raise SystemExit(2)
     NokiaConverter().mainloop()
