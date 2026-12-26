@@ -3,13 +3,17 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import math
 import os
 import platform
 import queue
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -38,7 +42,7 @@ DEVICES = {
     "诺基亚 N95 / N82（原厂 H.264 路线）": Device("320x240", "libx264", 25, 640, 96, 44100, "参考原厂 Nseries：H.264 Constrained Baseline、25fps、无 B 帧"),
     "诺基亚 5800 / 5230 / X6": Device("640x360", "libx264", 25, 800, 96, 44100, "H.264 Baseline，适合 640×360 触屏 S60"),
     "诺基亚 N8 / E7 / C7": Device("640x360", "libx264", 25, 1100, 96, 44100, "H.264 Baseline，Symbian^3 机型"),
-    "诺基亚 S40 通用（最兼容）": Device("320x240", "h263", 15, 220, 48, 22050, "3GP/H.263 + AAC，画质较低但兼容范围最大"),
+    "诺基亚 S40 通用（最兼容）": Device("176x144", "h263", 15, 220, 48, 22050, "3GP/H.263 + AAC，默认保持比例并补黑边至 176×144"),
 }
 
 QUALITIES = {
@@ -81,12 +85,125 @@ def find_tool(name: str) -> str | None:
     return shutil.which(exe) or shutil.which(name)
 
 
+@dataclass
+class Clip:
+    source: Path
+    output: Path
+    note: str = ""
+    original_stat: os.stat_result | None = None
+    source_stat: os.stat_result | None = None
+    duration: float = 0
+    original: str = "—"
+    geometry: str = "—"
+    size_mb: float | None = None
+    error: str = ""
+
+
+def same_file_version(current: os.stat_result, previous: os.stat_result) -> bool:
+    return (os.path.samestat(current, previous) and current.st_size == previous.st_size
+            and current.st_mtime_ns == previous.st_mtime_ns)
+
+
+def check_source(clip: Clip) -> None:
+    try:
+        if clip.source_stat is not None and same_file_version(clip.source.stat(), clip.source_stat):
+            return
+    except OSError:
+        pass
+    raise ValueError(f"输入文件已变化或无法读取，请重新预检：{clip.source}")
+
+
+def rename_new_linux(target: Path, out: Path) -> None:
+    """Publish on Linux filesystems without hard links, without a copy or a check/unlink race."""
+    import ctypes
+
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is None:
+        raise OSError(errno.ENOSYS, "系统不支持安全改名，请选择支持硬链接的输出目录")
+    at_fdcwd, no_replace = -100, 1  # Linux AT_FDCWD and RENAME_NOREPLACE
+    if rename(at_fdcwd, os.fsencode(target), at_fdcwd, os.fsencode(out), no_replace) != 0:
+        code = ctypes.get_errno()
+        if code in {errno.EINVAL, errno.ENOSYS, errno.ENOTSUP}:
+            raise OSError(code, "此文件系统不支持安全改名，请更换输出目录", str(out))
+        raise OSError(code, os.strerror(code), str(out))
+
+
+def plan_outputs(files: list[Path], folder: Path, codec: str, overwrite: bool) -> list[Clip]:
+    """Reserve names across the whole batch, including inputs that have not been probed yet."""
+    extension = ".3gp" if codec == "h263" else ".mp4"
+    reserved = {path.resolve() for path in files}
+    clips = []
+    for source in files:
+        target = folder / f"{source.stem}_NOKIA{extension}"
+        clip = Clip(source, target)
+        number = 1
+        while True:
+            path = clip.output
+            if path.resolve() not in reserved and not path.is_symlink():
+                if not path.exists():
+                    break
+                if number == 1 and overwrite and path.is_file() and path.stat().st_nlink == 1:
+                    clip.note = "将覆盖已有文件"
+                    clip.original_stat = path.stat()
+                    break
+            number += 1
+            clip.output = target.with_name(f"{target.stem}_{number}{extension}")
+            clip.note = "同名，已改名"
+        reserved.add(clip.output.resolve())
+        clips.append(clip)
+    return clips
+
+
+def inspect_clip(clip: Clip, ffprobe: str, ffmpeg: str, filters: str, vb: int, ab: int) -> None:
+    """Read local metadata and run the actual scaling chain on the first video frame."""
+    if not clip.source.is_file():
+        raise ValueError("找不到输入文件")
+    clip.source_stat = clip.source.stat()
+    local = ["-protocol_whitelist", "file,pipe", "-i", str(clip.source)]
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    probe = subprocess.run(
+        [ffprobe, "-v", "error", "-show_entries",
+         "format=duration:stream=codec_type,width,height:stream_disposition=attached_pic", "-of", "json", *local],
+        capture_output=True, timeout=15, creationflags=flags,
+    )
+    check_source(clip)
+    if probe.returncode:
+        raise ValueError("无法读取媒体，请检查文件格式或完整性")
+    data = json.loads(probe.stdout)
+    streams = data.get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if not video or video.get("disposition", {}).get("attached_pic"):
+        raise ValueError("首个视频流缺失或为封面")
+    sound = any(s.get("codec_type") == "audio" for s in streams)
+    clip.original = f"{video.get('width')}×{video.get('height')}" + (" 有声" if sound else " 无声")
+    try:
+        clip.duration = float(data.get("format", {}).get("duration", 0))
+    except (TypeError, ValueError, OverflowError):
+        clip.duration = 0
+    if not math.isfinite(clip.duration) or clip.duration <= 0:
+        clip.duration = 0
+        raise ValueError("无法确定有效时长")
+    clip.size_mb = clip.duration * (vb + (ab if sound else 0)) / 8000
+    frame = subprocess.run(
+        [ffmpeg, "-hide_banner", "-nostdin", *local, "-map", "0:v:0", "-vf", filters + ",showinfo",
+         "-frames:v", "1", "-an", "-f", "null", "-"],
+        capture_output=True, timeout=15, creationflags=flags,
+    )
+    check_source(clip)
+    match = re.search(rb"\[Parsed_showinfo_\d+ [^\n]+\bs:(\d+x\d+)\b", frame.stderr)
+    if frame.returncode or not match:
+        raise ValueError("首帧解码或缩放失败，请检查视频与画面设置")
+    clip.geometry = match[1].decode().replace("x", "×")
+    if clip.output.suffix == ".3gp" and clip.geometry not in {"128×96", "176×144", "352×288", "704×576", "1408×1152"}:
+        raise ValueError("H.263 不支持此尺寸，可选 176x144 并补黑边，或改用 MPEG-4")
+
+
 class NokiaConverter(tk.Tk if tk else object):
     def __init__(self) -> None:
         super().__init__()
         self.title("诺基亚视频转换器 v1.7")
         self.geometry("980x720")
-        self.minsize(780, 560)
+        self.minsize(780, 640)
         self.files: list[Path] = []
         self.running = False
         self.cancelled = False
@@ -101,6 +218,7 @@ class NokiaConverter(tk.Tk if tk else object):
         self.protocol("WM_DELETE_WINDOW", self._close)
 
     def _make_vars(self) -> None:
+        self.applied_device: Device | None = None
         self.device = tk.StringVar(value=next(iter(DEVICES)))
         self.quality = tk.StringVar(value="均衡（推荐）")
         self.outdir = tk.StringVar(value=str(Path.home() / "Videos" / "Nokia"))
@@ -157,13 +275,13 @@ class NokiaConverter(tk.Tk if tk else object):
         ttk.Combobox(scaling, textvariable=self.portrait_mode, values=PORTRAIT_MODES,
                      state="readonly", width=29).grid(row=0, column=3, sticky="ew", padx=(3, 0))
         scaling.columnconfigure(1, weight=1); scaling.columnconfigure(3, weight=1)
-        ttk.Label(scaling, text="默认智能模式：横屏限制宽度、竖屏限制高度，保持比例且不加黑边",
+        ttk.Label(scaling, text="智能模式保持比例且不加黑边；S40 默认补黑边以符合 H.263 尺寸要求",
                   foreground="#555555").grid(row=1, column=0, columnspan=4, sticky="w", pady=(5, 0))
 
         # 关键操作置于顶部，窗口较矮时也不会被遮住。
         action = ttk.Frame(root, padding=(0, 10, 0, 2))
         action.pack(fill="x")
-        self.start_btn = tk.Button(action, text="▶  开始转换", command=self._start,
+        self.start_btn = tk.Button(action, text="▶  预检并转换…", command=self._start,
                                    bg="#16833b", fg="white", activebackground="#116c31",
                                    activeforeground="white", font=("sans", 12, "bold"),
                                    padx=24, pady=7, relief="flat", cursor="hand2")
@@ -185,8 +303,8 @@ class NokiaConverter(tk.Tk if tk else object):
                   foreground="#555555").pack(fill="x", pady=(2, 0))
 
         frame = ttk.Frame(root)
-        frame.pack(fill="both", expand=True, pady=10)
-        self.listbox = tk.Listbox(frame, selectmode="extended", height=10)
+        frame.pack(fill="both", expand=True, pady=5)
+        self.listbox = tk.Listbox(frame, selectmode="extended", height=1)
         sb = ttk.Scrollbar(frame, orient="vertical", command=self.listbox.yview)
         self.listbox.configure(yscrollcommand=sb.set)
         self.listbox.pack(side="left", fill="both", expand=True); sb.pack(side="right", fill="y")
@@ -229,9 +347,20 @@ class NokiaConverter(tk.Tk if tk else object):
     def _apply_preset(self) -> None:
         d = DEVICES[self.device.get()]
         vm, am = QUALITIES[self.quality.get()]
-        self.size.set(d.size); self.codec.set(d.codec); self.fps.set(str(d.fps))
-        self.vbitrate.set(str(round(d.vbitrate * vm))); self.abitrate.set(str(round(d.abitrate * am)))
-        self.audio_rate.set(str(d.audio_rate)); self.note.configure(text=d.note)
+        if d != self.applied_device:
+            if d.codec == "h263":
+                self.previous_scale = self.scale_mode.get()
+                self.scale_mode.set(SCALE_MODES[4])
+            elif self.applied_device and self.applied_device.codec == "h263":
+                self.scale_mode.set(self.previous_scale)
+            self.applied_device = d
+            self.size.set(d.size)
+            self.codec.set(d.codec)
+            self.fps.set(str(d.fps))
+            self.audio_rate.set(str(d.audio_rate))
+            self.note.configure(text=d.note)
+        self.vbitrate.set(str(round(d.vbitrate * vm)))
+        self.abitrate.set(str(round(d.abitrate * am)))
         self._refresh()
 
     def _add(self) -> None:
@@ -269,7 +398,7 @@ class NokiaConverter(tk.Tk if tk else object):
         if self.files and not self.running:
             try:
                 vb, ab = int(self.vbitrate.get()), int(self.abitrate.get())
-                self.status.set(f"已添加 {len(self.files)} 个视频；预计每小时约 {(vb + ab) * 3600 / 8 / 1024:.0f} MB")
+                self.status.set(f"已添加 {len(self.files)} 个视频；按有声视频粗估每小时约 {(vb + ab) * 3600 / 8000:.0f} MB")
             except ValueError:
                 self.status.set(f"已添加 {len(self.files)} 个视频")
 
@@ -277,8 +406,8 @@ class NokiaConverter(tk.Tk if tk else object):
         d = filedialog.askdirectory(initialdir=self.outdir.get())
         if d: self.outdir.set(d)
 
-    def _open_out(self) -> None:
-        path = Path(self.outdir.get())
+    def _open_out(self, path: Path | None = None) -> None:
+        path = path or Path(self.outdir.get())
         path.mkdir(parents=True, exist_ok=True)
         try:
             if os.name == "nt":
@@ -290,16 +419,13 @@ class NokiaConverter(tk.Tk if tk else object):
         except OSError as e:
             messagebox.showerror("无法打开文件夹", f"输出目录是：\n{path}\n\n{e}")
 
-    def _probe(self, path: Path) -> float:
-        cmd = [self.ffprobe or "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path)]
-        data = json.loads(subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT))
-        return float(data["format"]["duration"])
-
     def _validate(self) -> tuple[int, int, int, int]:
-        if not self.files: raise ValueError("请先添加至少一个视频")
+        if not self.files:
+            raise ValueError("请先添加至少一个视频")
         self.ffmpeg, self.ffprobe = find_tool("ffmpeg"), find_tool("ffprobe")
         if not self.ffmpeg or not self.ffprobe:
-            raise ValueError("找不到 FFmpeg/ffprobe。Windows 可把 ffmpeg.exe 和 ffprobe.exe 放到程序同一文件夹。")
+            missing = [name for name, path in (("ffmpeg", self.ffmpeg), ("ffprobe", self.ffprobe)) if not path]
+            raise ValueError(f"找不到 {'、'.join(missing)}。请安装工具或将其放到程序同一文件夹。")
         try:
             w, h = map(int, self.size.get().lower().split("x")); fps = int(self.fps.get())
             vb, ab, ar = int(self.vbitrate.get()), int(self.abitrate.get()), int(self.audio_rate.get())
@@ -309,19 +435,153 @@ class NokiaConverter(tk.Tk if tk else object):
         return vb, ab, ar, fps
 
     def _start(self) -> None:
-        try: self._validate()
-        except ValueError as e: messagebox.showerror("无法开始", str(e)); return
-        Path(self.outdir.get()).mkdir(parents=True, exist_ok=True)
+        try:
+            vb, ab, _, _ = self._validate()
+            if not self.outdir.get().strip():
+                raise ValueError("请填写输出目录")
+            folder = Path(self.outdir.get()).absolute()
+            parent = next((path for path in (folder, *folder.parents) if path.exists()), folder)
+            if not parent.is_dir() or not os.access(parent, os.W_OK):
+                raise ValueError("输出路径不是可写目录，请重新选择")
+            clips = plan_outputs(self.files, folder, self.codec.get(), self.overwrite.get())
+            video = self._video_args()
+        except (ValueError, OSError, RuntimeError) as e:
+            messagebox.showerror("无法预检", str(e))
+            return
+
+        dialog = tk.Toplevel(self)
+        dialog.title("批量转换预检")
+        dialog.transient(self)
+        dialog.geometry("960x480")
+        dialog.minsize(620, 360)
+        dialog.grab_set()
+        panel = ttk.Frame(dialog, padding=12)
+        panel.pack(fill="both", expand=True)
+        summary = ttk.Label(panel, text=f"正在检查 0/{len(clips)}…", font=("sans", 11, "bold"))
+        summary.pack(anchor="w")
+        ttk.Label(panel, text=f"{self.codec.get()} · {self.fps.get()} fps · 视频 {vb} / 音频 {ab} kbps"
+                  " · 按时长和码率粗估，未计封装开销，实际大小可能不同").pack(anchor="w", pady=(4, 10))
+        actions = ttk.Frame(panel)
+        actions.pack(side="bottom", fill="x", pady=(8, 0))
+        detail = ttk.Label(panel, wraplength=580, justify="left")
+        detail.pack(side="bottom", fill="x", pady=(6, 0))
+        table = ttk.Frame(panel)
+        table.pack(fill="both", expand=True)
+        columns = [("输入文件", 155), ("原始尺寸 / 音频", 125), ("时长", 75), ("输出尺寸", 90),
+                   ("估算 MB", 80), ("输出文件", 195), ("检查结果", 175)]
+        tree = ttk.Treeview(table, columns=[c for c, _ in columns], show="headings", selectmode="browse")
+        for name, width in columns:
+            tree.heading(name, text=name)
+            tree.column(name, width=width, minwidth=width)
+        tree.tag_configure("error", foreground="#ac2525")
+        tree.tag_configure("conflict", foreground="#975200")
+        vertical = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
+        horizontal = ttk.Scrollbar(table, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+
+        def show_detail(_event=None):
+            if tree.selection():
+                clip = clips[int(tree.selection()[0])]
+                detail.configure(text=f"输入：{clip.source}\n输出：{clip.output}\n{clip.error or clip.note or '新建文件'}")
+
+        tree.bind("<<TreeviewSelect>>", show_detail)
+        for i, clip in enumerate(clips):
+            tree.insert("", "end", iid=str(i), values=(clip.source.name, "—", "—", "—", "—", clip.output.name, "等待检查"))
+        tree.selection_set("0")
+        tree.focus("0")
+        tree.focus_set()
+        stop = threading.Event()
+        results = queue.Queue()
+
+        def close():
+            stop.set()
+            dialog.destroy()
+
+        def convert():
+            replacements = sum(c.original_stat is not None for c in clips)
+            if replacements and not messagebox.askyesno(
+                "确认覆盖", f"将覆盖 {replacements} 个已有文件。返回并取消勾选“覆盖同名文件”可保留原文件。\n继续吗？",
+                parent=dialog, default="no",
+            ):
+                return
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                messagebox.showerror("无法创建输出目录", str(e), parent=dialog)
+                return
+            close()
+            self._begin_conversion(clips, video)
+
+        dialog.protocol("WM_DELETE_WINDOW", close)
+        dialog.bind("<Escape>", lambda _event: close())
+        ttk.Button(actions, text="返回调整 (Esc)", command=close).pack(side="left")
+        confirm = ttk.Button(actions, text="开始转换", command=convert, state="disabled")
+        confirm.pack(side="right")
+
+        filters = video[video.index("-vf") + 1]
+
+        def check():
+            for i, clip in enumerate(clips):
+                if stop.is_set():
+                    return
+                try:
+                    inspect_clip(clip, self.ffprobe, self.ffmpeg, filters, vb, ab)
+                except subprocess.TimeoutExpired:
+                    clip.error = "读取超时，请检查文件后重试"
+                except (OSError, ValueError, TypeError, OverflowError, AttributeError) as e:
+                    clip.error = str(e)
+                results.put(i)
+
+        def update():
+            for _ in range(50):
+                if results.empty():
+                    break
+                i = results.get_nowait()
+                clip = clips[i]
+                size = f"≈{clip.size_mb:.2f}" if clip.size_mb is not None else "—"
+                duration = self._clock(clip.duration) if clip.duration >= 1 else ("< 1 秒" if clip.duration else "—")
+                tree.item(str(i), values=(clip.source.name, clip.original, duration, clip.geometry, size,
+                          clip.output.name, clip.error or clip.note or "通过"),
+                          tags=("error" if clip.error else "conflict" if clip.note else "ok",))
+                show_detail()
+                summary.configure(text=f"正在检查 {i + 1}/{len(clips)}…")
+                if i + 1 == len(clips):
+                    failed = [i for i, item in enumerate(clips) if item.error]
+                    if failed:
+                        tree.selection_set(str(failed[0]))
+                        tree.focus(str(failed[0]))
+                        tree.see(str(failed[0]))
+                        summary.configure(text=f"{len(failed)} 个文件未通过，请返回调整参数或移除这些文件")
+                    else:
+                        total = sum(c.size_mb for c in clips)
+                        summary.configure(text=f"{len(clips)} 个文件 · 预计约 {total:.2f} MB"
+                                          f" · 自动改名 {sum(bool(c.note) and c.original_stat is None for c in clips)} 个"
+                                          f" · 将覆盖 {sum(c.original_stat is not None for c in clips)} 个")
+                        confirm.configure(state="normal")
+                    return
+            dialog.after(80, update)
+
+        threading.Thread(target=check, daemon=True).start()
+        dialog.after(80, update)
+
+    def _begin_conversion(self, clips: list[Clip], video: list[str]) -> None:
         self.running = True; self.cancelled = False; self.progress.set(0); self.started_at = time.monotonic()
-        self.progress_text.set(f"准备转换，共 {len(self.files)} 个文件…")
+        self.progress_text.set(f"准备转换，共 {len(clips)} 个文件…")
         self.start_btn.configure(state="disabled"); self.cancel_btn.configure(state="normal")
-        threading.Thread(target=self._worker, daemon=True).start()
+        audio = ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", f"{self.abitrate.get()}k",
+                 "-ar", self.audio_rate.get(), "-ac", "2" if self.stereo.get() else "1"]
+        if self.normalize.get():
+            audio += ["-af", "loudnorm=I=-16:TP=-2:LRA=11"]
+        self.batch_folder = clips[0].output.parent
+        self.batch_count = len(clips)
+        threading.Thread(target=self._worker, args=(clips, video, audio, self.two_pass.get()), daemon=True).start()
 
-    def _output_path(self, src: Path) -> Path:
-        ext = ".3gp" if self.codec.get() == "h263" else ".mp4"
-        return Path(self.outdir.get()) / f"{src.stem}_NOKIA{ext}"
-
-    def _video_args(self, pass_no: int | None = None, passlog: str = "") -> list[str]:
+    def _video_args(self) -> list[str]:
         w, h = self.size.get().lower().split("x")
         mode = self.scale_mode.get()
         # FFmpeg 默认先应用手机/相机的旋转元数据。这里再允许用户把真正的竖屏画面转为横屏。
@@ -366,7 +626,6 @@ class NokiaConverter(tk.Tk if tk else object):
             qmax = {"极省空间": 24, "省空间": 20, "均衡（推荐）": 16, "高质量": 13, "最高质量": 11}[self.quality.get()]
             args += ["-g", self.fps.get(), "-mbd", "rd", "-trellis", "1", "-qmin", "2", "-qmax", str(qmax), "-qcomp", "0.65"]
         args += ["-b:v", f"{vb}k", "-maxrate", f"{peak}k", "-bufsize", f"{peak * 2}k", "-fps_mode", "cfr"]
-        if pass_no: args += ["-pass", str(pass_no), "-passlogfile", passlog]
         return args
 
     def _run(self, cmd: list[str], duration: float, base: float, span: float,
@@ -388,39 +647,63 @@ class NokiaConverter(tk.Tk if tk else object):
                 except (ValueError, ZeroDivisionError): pass
         if self.cancelled and self.proc.poll() is None: self.proc.terminate()
         code = self.proc.wait()
+        self.proc.stdout.close()
         if code and not self.cancelled: raise RuntimeError(f"FFmpeg 转换失败（退出码 {code}）")
 
-    def _worker(self) -> None:
+    def _worker(self, clips: list[Clip], video: list[str], audio: list[str], use_two: bool) -> None:
         try:
-            total = len(self.files)
-            for idx, src in enumerate(self.files):
-                if self.cancelled: break
+            total = len(clips)
+            for idx, clip in enumerate(clips):
+                if self.cancelled:
+                    break
+                src, out, duration = clip.source, clip.output, clip.duration
                 self.events.put(("status", f"正在处理 {idx + 1}/{total}：{src.name}"))
-                duration = self._probe(src); out = self._output_path(src)
-                if out.exists() and not self.overwrite.get():
-                    n = 2
-                    while out.with_name(f"{out.stem}_{n}{out.suffix}").exists(): n += 1
-                    out = out.with_name(f"{out.stem}_{n}{out.suffix}")
-                common = [self.ffmpeg or "ffmpeg", "-hide_banner", "-y", "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1"]
+                common = [self.ffmpeg, "-hide_banner", "-nostdin", "-protocol_whitelist", "file,pipe",
+                          "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1", *video]
                 base, unit = idx * 100 / total, 100 / total
-                use_two = self.two_pass.get()
-                passlog = str(Path(self.outdir.get()) / f".nokia-pass-{os.getpid()}-{idx}")
-                if use_two:
-                    cmd1 = common + self._video_args(1, passlog) + ["-an", "-f", "null", os.devnull, "-progress", "pipe:1", "-nostats"]
-                    self._run(cmd1, duration, base, unit * .45, idx + 1, total, "第一遍：分析画面")
-                if self.cancelled: break
-                audio = ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", f"{self.abitrate.get()}k", "-ar", self.audio_rate.get(), "-ac", "2" if self.stereo.get() else "1"]
-                if self.normalize.get(): audio += ["-af", "loudnorm=I=-16:TP=-2:LRA=11"]
-                mux = ["-movflags", "+faststart"]
-                if out.suffix.lower() == ".mp4":
-                    mux += ["-brand", "mp42"]
-                mux += ["-metadata", "comment=Converted for Nokia", "-progress", "pipe:1", "-nostats", str(out)]
-                cmd2 = common + self._video_args(2 if use_two else None, passlog) + audio + mux
-                self._run(cmd2, duration, base + (unit * .45 if use_two else 0), unit * (.55 if use_two else 1),
-                          idx + 1, total, "第二遍：生成视频" if use_two else "正在生成视频")
-                for suffix in ("-0.log", "-0.log.mbtree"):
-                    try: Path(passlog + suffix).unlink()
-                    except FileNotFoundError: pass
+                with tempfile.TemporaryDirectory(dir=out.parent, prefix=".nokia-") as temp:
+                    pass_args = ["-passlogfile", str(Path(temp) / "pass")]
+                    if use_two:
+                        cmd1 = common + ["-y", "-pass", "1", *pass_args, "-an", "-f", "null", os.devnull,
+                                         "-progress", "pipe:1", "-nostats"]
+                        check_source(clip)
+                        self._run(cmd1, duration, base, unit * .45, idx + 1, total, "第一遍：分析画面")
+                    if self.cancelled:
+                        break
+                    # Publish only completed files. Some FFmpeg builds exit 0 even when -n refuses a name.
+                    target = Path(temp) / out.name
+                    mux = ["-movflags", "+faststart"]
+                    if out.suffix.lower() == ".mp4":
+                        mux += ["-brand", "mp42"]
+                    mux += ["-metadata", "comment=Converted for Nokia", "-progress", "pipe:1", "-nostats", str(target)]
+                    cmd2 = common + ["-n"] + (["-pass", "2", *pass_args] if use_two else []) + audio + mux
+                    check_source(clip)
+                    self._run(cmd2, duration, base + (unit * .45 if use_two else 0), unit * (.55 if use_two else 1),
+                              idx + 1, total, "第二遍：生成视频" if use_two else "正在生成视频")
+                    if self.cancelled:
+                        break
+                    check_source(clip)
+                    if not target.is_file() or target.stat().st_size == 0:
+                        raise RuntimeError(f"未生成有效文件（缺失或为空），未保存：{out.name}")
+                    if clip.original_stat is not None:
+                        current = out.lstat()
+                        if not same_file_version(current, clip.original_stat) or current.st_nlink != 1:
+                            raise RuntimeError(f"预检后目标文件已变化，请重新预检：{out}")
+                        target.replace(out)
+                    elif os.name == "nt":
+                        target.rename(out)  # Windows rename refuses existing destinations.
+                    else:
+                        try:
+                            os.link(target, out)
+                        except OSError as e:
+                            if e.errno not in {errno.EPERM, errno.ENOTSUP, errno.ENOSYS}:
+                                raise
+                            if not sys.platform.startswith("linux"):
+                                raise OSError("此文件系统不支持安全保存，请更换输出目录") from e
+                            if self.cancelled:
+                                break
+                            check_source(clip)
+                            rename_new_linux(target, out)
             self.events.put(("done", self.cancelled))
         except Exception as e: self.events.put(("error", str(e)))
 
@@ -443,11 +726,11 @@ class NokiaConverter(tk.Tk if tk else object):
                 elif kind == "done":
                     self.running = False; self.start_btn.configure(state="normal"); self.cancel_btn.configure(state="disabled")
                     self.status.set("已取消" if value else "转换完成")
-                    self.progress_text.set("转换已取消" if value else f"总进度 100% · 全部 {len(self.files)} 个文件已完成")
+                    self.progress_text.set("转换已取消" if value else f"总进度 100% · 全部 {self.batch_count} 个文件已完成")
                     if not value:
                         self.progress.set(100)
-                        if messagebox.askyesno("转换完成", f"视频已保存到：\n{self.outdir.get()}\n\n现在打开输出文件夹吗？"):
-                            self._open_out()
+                        if messagebox.askyesno("转换完成", f"视频已保存到：\n{self.batch_folder}\n\n现在打开输出文件夹吗？"):
+                            self._open_out(self.batch_folder)
                 elif kind == "error":
                     self.running = False; self.start_btn.configure(state="normal"); self.cancel_btn.configure(state="disabled")
                     self.status.set("转换失败"); messagebox.showerror("转换失败", value)
